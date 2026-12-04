@@ -1,50 +1,52 @@
 package br.com.isiflix.demomcp.auth;
 
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
+import org.springframework.ai.mcp.customizer.McpServerCustomizer;
+import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStatelessServerTransport;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.security.autoconfigure.web.servlet.PathRequest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.MediaType;
-
-import org.springframework.security.authentication.*;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.core.authority.SimpleGrantedAuthority;
-import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.core.GrantedAuthority;
-
+import org.springframework.security.authentication.AuthenticationProvider;
+import org.springframework.security.authentication.AuthenticationServiceException;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
-
-import org.springframework.security.oauth2.core.*;
-import org.springframework.security.oauth2.server.authorization.*;
-import org.springframework.security.oauth2.server.resource.introspection.*;
-
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.core.DefaultOAuth2AuthenticatedPrincipal;
+import org.springframework.security.oauth2.server.authorization.InMemoryOAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2AuthorizationService;
+import org.springframework.security.oauth2.server.authorization.OAuth2TokenType;
+import org.springframework.security.oauth2.server.resource.introspection.BadOpaqueTokenException;
+import org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.authentication.logout.LogoutFilter;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
-
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.filter.OncePerRequestFilter;
 
-import org.springframework.ai.mcp.customizer.McpServerCustomizer;
-import org.springframework.ai.mcp.server.webmvc.transport.WebMvcStatelessServerTransport;
-
 import io.modelcontextprotocol.common.McpTransportContext;
-
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-
-import java.io.IOException;
+import jakarta.servlet.http.HttpServletResponseWrapper;
 
 @Configuration
 @EnableWebSecurity
@@ -143,16 +145,24 @@ public class SecurityConfig {
 	@Order(1)
 	public SecurityFilterChain oauthChain(HttpSecurity http, AuthService auth) throws Exception {
 
-		http.oauth2AuthorizationServer(oauth -> http.securityMatcher(oauth.getEndpointsMatcher()))
+		http.oauth2AuthorizationServer(oauth -> {
 
-				.authorizeHttpRequests(request -> request.anyRequest().authenticated())
+		    http.securityMatcher(oauth.getEndpointsMatcher());
 
-				.exceptionHandling(
-						ex -> ex.defaultAuthenticationEntryPointFor(new LoginUrlAuthenticationEntryPoint("/login"),
-								new MediaTypeRequestMatcher(MediaType.TEXT_HTML)))
-
-				.addFilterBefore(reauthenticationFilter(auth), LogoutFilter.class);
-
+		    oauth.authorizationServerMetadataEndpoint(metadata ->
+		        metadata.authorizationServerMetadataCustomizer(
+		            builder -> builder.claim(
+		                "authorization_response_iss_parameter_supported",
+		                true
+		            )
+		        )
+		    );
+		})
+		.authorizeHttpRequests(request -> request.anyRequest().authenticated())
+		.exceptionHandling(
+				ex -> ex.defaultAuthenticationEntryPointFor(new LoginUrlAuthenticationEntryPoint("/login"),
+						new MediaTypeRequestMatcher(MediaType.TEXT_HTML)))
+		.addFilterBefore(reauthenticationFilter(auth), LogoutFilter.class);
 		return http.build();
 	}
 
@@ -238,35 +248,69 @@ public class SecurityConfig {
 	// A CONEXAO DO ERP ESTIVER EXPIRADA
 	// ==========================================
 
-	private OncePerRequestFilter reauthenticationFilter(AuthService auth) {
+	private OncePerRequestFilter reauthenticationFilter(
+		    AuthService auth
+		) {
 
-		return new OncePerRequestFilter() {
+		    return new OncePerRequestFilter() {
 
-			@Override
-			protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
-					throws ServletException, IOException {
+		        @Override
+		        protected void doFilterInternal(
+		            HttpServletRequest request,
+		            HttpServletResponse response,
+		            FilterChain chain
+		        ) throws ServletException, IOException {
 
-				if ("/oauth2/authorize".equals(request.getServletPath())) {
+		            // Para outros endpoints, nao modifica nada.
+		            if (!"/oauth2/authorize".equals(
+		                    request.getServletPath())) {
 
-					Authentication current = SecurityContextHolder.getContext().getAuthentication();
+		                chain.doFilter(request, response);
+		                return;
+		            }
 
-					if (current instanceof UsernamePasswordAuthenticationToken && current.isAuthenticated()
-							&& !auth.isActive(current.getName())) {
+		            // Verifica se existe uma sessao autenticada.
+		            Authentication current =
+		                SecurityContextHolder
+		                    .getContext()
+		                    .getAuthentication();
 
-						SecurityContextHolder.clearContext();
+		            // Se a conexao com o ERP expirou,
+		            // invalida a autenticacao anterior.
+		            if (current instanceof
+		                    UsernamePasswordAuthenticationToken
+		                && current.isAuthenticated()
+		                && !auth.isActive(current.getName())) {
 
-						var session = request.getSession(false);
+		                SecurityContextHolder.clearContext();
 
-						if (session != null) {
-							session.invalidate();
-						}
-					}
-				}
+		                var session = request.getSession(false);
 
-				chain.doFilter(request, response);
-			}
-		};
-	}
+		                if (session != null) {
+		                    session.invalidate();
+		                }
+		            }
+
+		            // Intercepta o redirect gerado pelo Spring
+		            // e acrescenta o parametro iss.
+		            HttpServletResponseWrapper wrapper =
+		                new HttpServletResponseWrapper(response) {
+
+		                    @Override
+		                    public void sendRedirect(
+		                        String location
+		                    ) throws IOException {
+
+		                        super.sendRedirect(
+		                            adicionarIssuer(location)
+		                        );
+		                    }
+		                };
+
+		            chain.doFilter(request, wrapper);
+		        }
+		    };
+		}
 
 	@Bean
 	@Order(0)
@@ -281,5 +325,45 @@ public class SecurityConfig {
 				.headers(headers -> headers.frameOptions(frame -> frame.sameOrigin()));
 
 		return http.build();
+	}
+	
+	private String adicionarIssuer(String location) {
+
+	    URI uri = URI.create(location);
+
+	    String query = uri.getRawQuery();
+
+	    // Nao altera redirecionamentos comuns,
+	    // como o redirecionamento para /login.
+	    if (query == null) {
+	        return location;
+	    }
+
+	    // Identifica uma resposta de autorizacao OAuth.
+	    boolean oauthResponse = Arrays.stream(query.split("&"))
+	        .anyMatch(param ->
+	            param.startsWith("code=")
+	            || param.startsWith("error=")
+	        );
+
+	    if (!oauthResponse) {
+	        return location;
+	    }
+
+	    // Evita duplicar o parametro iss.
+	    boolean possuiIssuer = Arrays.stream(query.split("&"))
+	        .anyMatch(param -> param.startsWith("iss="));
+
+	    if (possuiIssuer) {
+	        return location;
+	    }
+
+	    // Codifica o endereco do emissor.
+	    String issuer = URLEncoder.encode(
+	        gatewayUrl,
+	        StandardCharsets.UTF_8
+	    );
+
+	    return location + "&iss=" + issuer;
 	}
 }
